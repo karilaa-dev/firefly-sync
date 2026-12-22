@@ -41,6 +41,22 @@ export function apiBase(url: string) {
   return parsed.href.replace(/\/+$/, "").replace(/\/api\/v1$/, "") + "/api/v1";
 }
 
+// Firefly pages by journal, then groups the selected lines. A group can span pages.
+function collectGroup(groups: Map<string, Group>, journals: Set<string>, group: Group) {
+  const parts = group.attributes?.transactions;
+  if (!group.id || !Array.isArray(parts) || !parts.length)
+    throw new Error("Invalid Firefly transaction group");
+  for (const part of parts) {
+    const id = part.transaction_journal_id;
+    if (!id || journals.has(String(id))) throw new Error("Missing or repeated Firefly journal ID");
+    journals.add(String(id));
+  }
+  const prior = groups.get(group.id);
+  if (prior) prior.attributes.transactions.push(...parts);
+  else groups.set(group.id, group);
+  return !prior;
+}
+
 export class Firefly {
   readonly base: string;
   constructor(
@@ -98,6 +114,7 @@ export class Firefly {
   async list<T extends { id: string }>(path: string): Promise<T[]> {
     const rows: T[] = [];
     const seen = new Set<string>();
+    const groups = path.split("?")[0].endsWith("/transactions") ? new Map<string, Group>() : null;
     let pages: number | undefined;
     let total: number | undefined;
     for (let page = 1; ; page++) {
@@ -117,12 +134,16 @@ export class Firefly {
       pages = info.total_pages;
       total = info.total;
       for (const row of result.data) {
+        if (groups) {
+          if (collectGroup(groups, seen, row as unknown as Group)) rows.push(row);
+          continue;
+        }
         if (!row.id || seen.has(row.id)) throw new Error("Duplicate Firefly page item");
         seen.add(row.id);
         rows.push(row);
       }
       if (page >= pages) {
-        if (total !== undefined && rows.length !== Number(total)) throw new Error("Incomplete Firefly read");
+        if (total !== undefined && seen.size !== Number(total)) throw new Error("Incomplete Firefly read");
         return rows;
       }
       if (!result.data.length) throw new Error("Empty Firefly page");
