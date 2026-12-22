@@ -1,4 +1,4 @@
-import { Gate } from "../shared/http";
+import { Gate, boundedBody } from "../shared/http";
 export interface Relation {
   accountId: string;
   id: string;
@@ -100,18 +100,26 @@ export class Mercury {
     if (!token) throw new Error("MERCURY_API_TOKEN is missing.");
   }
 
-  private async get(path: string, query: Record<string, string | string[]> = {}): Promise<unknown> {
+  private async getResponse(
+    path: string,
+    query: Record<string, string | string[]> = {},
+    accept = "application/json",
+  ) {
     const url = new URL("https://api.mercury.com/api/v1" + path);
     for (const [key, value] of Object.entries(query)) {
       for (const item of Array.isArray(value) ? value : [value]) url.searchParams.append(key, item);
     }
     const response = await this.gate.request(
       url,
-      { headers: { Authorization: "Bearer " + this.token, Accept: "application/json" } },
+      { headers: { Authorization: "Bearer " + this.token, Accept: accept } },
       this.request,
     );
     if (!response.ok) throw new Error("Mercury HTTP " + response.status);
-    return response.json();
+    return response;
+  }
+
+  private async get(path: string, query: Record<string, string | string[]> = {}): Promise<unknown> {
+    return (await this.getResponse(path, query)).json();
   }
 
   private async pages(path: string, field: string, query: Record<string, string | string[]> = {}) {
@@ -182,6 +190,49 @@ export class Mercury {
 
   async transactions(query: Record<string, string | string[]> = {}) {
     return (await this.pages("/transactions", "transactions", query)).map(parseTransaction);
+  }
+
+  async invoices() {
+    return (await this.pages("/ar/invoices", "invoices")).map((row) => {
+      const { id, destinationAccountId, status, updatedAt, amountPaid } = row;
+      if (
+        !identifier(id) ||
+        !identifier(destinationAccountId) ||
+        typeof status !== "string" ||
+        typeof updatedAt !== "string" ||
+        !Number.isFinite(Date.parse(updatedAt)) ||
+        (amountPaid != null && (typeof amountPaid !== "number" || !Number.isFinite(amountPaid)))
+      )
+        throw new Error("Invalid Mercury invoice");
+      // Drop customer fields and payment or public PDF URLs at the API boundary.
+      return { id, destinationAccountId, status, updatedAt, amountPaid };
+    });
+  }
+
+  async invoicePayments(id: string) {
+    if (!identifier(id)) throw new Error("Invalid invoice ID");
+    const result = await this.get("/ar/invoices/" + id + "/payments");
+    if (!isRecord(result) || !Array.isArray(result.payments)) throw new Error("Invalid invoice payments");
+    return result.payments.map((p: unknown) => {
+      if (!isRecord(p)) throw new Error("Invalid payment");
+      if (p.type === "cardCharge" || p.type === "manual") return null;
+      if (
+        p.type !== "transaction" ||
+        !isRecord(p.transaction) ||
+        !identifier(p.transaction.id) ||
+        typeof p.transaction.status !== "string"
+      )
+        throw new Error("Invalid payment transaction");
+      return { id: p.transaction.id, status: p.transaction.status };
+    });
+  }
+
+  async invoicePdf(id: string, maxBytes: number) {
+    if (!identifier(id)) throw new Error("Invalid invoice ID");
+    const response = await this.getResponse("/ar/invoices/" + id + "/pdf", {}, "application/pdf");
+    const bytes = await boundedBody(response, maxBytes);
+    if (bytes.subarray(0, 5).toString() !== "%PDF-") throw new Error("Unexpected invoice format");
+    return bytes;
   }
 
   async byId(id: string) {

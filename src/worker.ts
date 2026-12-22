@@ -9,6 +9,7 @@ import { Mercury } from "./mercury/provider";
 import { validateConfig } from "./mercury/config";
 import { planTransactions } from "./mercury/normalize";
 import { syncReceipts } from "./mercury/receipts";
+import { syncInvoices } from "./mercury/invoices";
 import { syncNames } from "./mercury/names";
 import { PayPal, DAY, history, historyRange, ReportingError } from "./paypal/provider";
 import { planMovements } from "./paypal/movements";
@@ -107,6 +108,7 @@ export class Worker {
       map: { mercury: mc },
       apply,
       receipts,
+      invoices,
       names,
     } = this.config;
     const inv = await this.mercury.discover();
@@ -162,6 +164,12 @@ export class Worker {
       : undefined;
     const namesReport = names ? await syncNames(this.api, this.state.db, mapped, mc, apply) : undefined;
     const files = receipts ? await syncReceipts(this.api, this.state.db, rows, ready, apply) : undefined;
+    const invoiceReport = invoices
+      ? await syncInvoices(this.mercury, this.api, this.state, ready, apply).catch((error) => {
+          if (error instanceof Throttled) throw error;
+          return { error: issue(error), review: 1 };
+        })
+      : undefined;
     return {
       ...result,
       balances,
@@ -173,6 +181,7 @@ export class Worker {
         unmapped +
         missing +
         (files?.review ?? 0) +
+        (invoiceReport?.review ?? 0) +
         (namesReport?.review ?? 0) +
         result.linksPending,
       unmapped,
@@ -183,6 +192,7 @@ export class Worker {
       skipped: plan.skipped,
       names: namesReport,
       receipts: files,
+      invoices: invoiceReport,
     };
   }
 

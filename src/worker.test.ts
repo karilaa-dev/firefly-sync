@@ -254,6 +254,7 @@ test("two-provider preview, first write, replay, and restart against native Fire
     state: dir,
     apply: false,
     receipts: true,
+    invoices: true,
     names: true,
     url: base,
     pat: "fixture",
@@ -313,6 +314,7 @@ test("two-provider preview, first write, replay, and restart against native Fire
         });
       if (route.endsWith("/credit")) return json({ accounts: [] });
       if (route.endsWith("/cards")) return json({ cards: [] });
+      if (route.endsWith("/ar/invoices")) return json({ invoices: [] });
       if (route.endsWith("/transactions"))
         return json({ transactions: more ? [] : [purchase, pending, settlement, ...extra] });
     }
@@ -383,7 +385,7 @@ test("two-provider preview, first write, replay, and restart against native Fire
     expect(oldest).toBe(Date.parse("2023-01-05T00:00:00Z"));
     expect(preview).toMatchObject({
       ok: true,
-      mercury: { planned: 2 },
+      mercury: { planned: 2, invoices: { scanned: 0, review: 0 } },
       paypal: { planned: 2, transfers: { matched: 1 } },
     });
     expect(writes).toHaveLength(0);

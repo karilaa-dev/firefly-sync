@@ -269,6 +269,7 @@ export async function planTransactions(
           config.accounts[credit.accountId],
           evidence,
         );
+        movement.creditKey = sourceKey(credit);
         if (day(debit) !== day(credit)) movement.journal.book_date = day(credit);
         movements.push(movement);
         counted.add(other.id);

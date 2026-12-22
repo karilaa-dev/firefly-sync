@@ -194,6 +194,7 @@ describe("paired statement entries", () => {
     const a = await run([credit, debit]);
     expect(a.issues).toEqual([]);
     expect(a.movements.length).toBe(1);
+    expect(a.movements[0]?.creditKey).toBe(sourceKey(credit));
     expect(a.movements[0]?.journal).toMatchObject({
       source_id: "11",
       destination_id: "12",

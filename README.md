@@ -8,12 +8,13 @@ A Bun worker for bringing Mercury and PayPal activity into Firefly III. It start
 - Internal transfers and card repayments use Firefly transfers. A repayment spanning multiple cards is allocated only when provider evidence or the posted balances establish the amounts. An ambiguous allocation stays in review.
 - PayPal payment and fee journals are linked. Wallet conversions use a transfer with both currencies. Holds do not change total funds. A withdrawal matched to a Mercury deposit is recorded once, on bank posting. A delayed or ambiguous match is reported separately.
 - Rules run on creation. Existing categories, tags, notes and descriptions are left alone. A changed amount, account, posting date or previously confirmed journal identity stops the affected import for review.
-- PDF, JPEG and PNG receipts and identifiable invoice attachments are uploaded to the exact Firefly transaction journal. The worker verifies the downloaded copy. It skips check images and unrelated files. It does not export a separate accounts-receivable invoice ledger.
+- Mercury receipts, bills and identifiable invoice attachments are uploaded to the exact Firefly transaction journal. PDF, JPEG and PNG files up to 16 MiB are supported. The worker verifies the downloaded copy and skips check images and unrelated files.
+- For Mercury Invoicing, the worker attaches the generated invoice PDF when a payment identifies a posted transaction on the invoice's destination account. It recognizes the receiving side of paired transfers. Manual and card payments without a Mercury transaction ID are skipped. An invoice alone never creates income.
 - The first successful write-mode scan learns Mercury names by stable account and card IDs, keeping existing Firefly labels. Later provider renames update only the name. A conflicting manual change or duplicate target name needs review.
 
 ## Configure
 
-Use a read-only Mercury token with access to accounts, cards, credit and transactions. The PayPal application needs Transaction Search and balance reporting. The Firefly user must have access to the intended administration, transactions, accounts, links and attachments. Enable the relevant currencies and native link types first.
+Use a read-only Mercury token with access to accounts, cards, credit and transactions. To retrieve generated invoices, allow read access to Mercury Invoicing too. The PayPal application needs Transaction Search and balance reporting. The Firefly user must have access to the intended administration, transactions, accounts, links and attachments. Enable the relevant currencies and native link types first.
 
 Copy [mapping.example.json](mapping.example.json) to a private location and replace every example value. Use the Firefly URL and the user ID from `GET /api/v1/about/user`. Use an asset account ID for each bank, card and wallet. Mercury's `paypalSettlementAccountIds` contains **Mercury bank IDs**. PayPal's `settlementBankAccountIds` contains the corresponding **Firefly IDs**. Use the same USD wallet on both sides. A new bank or card requires explicit mapping. For a verified split, `mercury.repaymentAllocations` accepts a map from checking transaction ID to card IDs and exact decimal USD strings.
 
@@ -29,6 +30,7 @@ Supply credentials at runtime. Keep the mapping private too.
 | `SYNC_APPLY` | Defaults to `false`. Set to `true` only after reviewing a preview and stopping any other importer. |
 | `SYNC_INTERVAL_MINUTES` | 15 through 1440, defaults to 15 |
 | `SYNC_NAMES`, `SYNC_RECEIPTS` | Optional booleans, both default to `true` |
+| `SYNC_INVOICES` | Read Mercury Invoicing and download matched invoice PDFs. Defaults to the value of `SYNC_RECEIPTS`. Set to `false` for tokens without invoicing access. |
 
 ### Run
 
@@ -60,4 +62,4 @@ An interrupted submission is recovered from Firefly readback. If no journal can 
 
 ## API references
 
-The worker uses [Mercury transactions](https://docs.mercury.com/reference/listtransactions), [PayPal Transaction Search](https://developer.paypal.com/api/transaction-search/v1/search-get), and the [Firefly III API](https://api-docs.firefly-iii.org/). See also [PayPal rate limits](https://developer.paypal.com/api/rate-limiting/), [Railpack Bun detection](https://railpack.com/languages/bun/) and [Dokploy Infisical configuration](https://docs.dokploy.com/docs/core/secrets-providers/infisical).
+The worker uses [Mercury transactions](https://docs.mercury.com/reference/listtransactions), [invoice payments](https://docs.mercury.com/reference/listinvoicepayments), [invoice PDFs](https://docs.mercury.com/reference/getinvoicepdf), [PayPal Transaction Search](https://developer.paypal.com/api/transaction-search/v1/search-get), and the [Firefly III API](https://api-docs.firefly-iii.org/). See also [PayPal rate limits](https://developer.paypal.com/api/rate-limiting/), [Railpack Bun detection](https://railpack.com/languages/bun/) and [Dokploy Infisical configuration](https://docs.dokploy.com/docs/core/secrets-providers/infisical).

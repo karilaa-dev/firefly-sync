@@ -67,6 +67,7 @@ export function settings(mode: string) {
     state: resolve(env.SYNC_STATE_DIR ?? "state"),
     apply: mode !== "preview" && bool("SYNC_APPLY", false),
     receipts: bool("SYNC_RECEIPTS", true),
+    invoices: bool("SYNC_INVOICES", bool("SYNC_RECEIPTS", true)),
     names: bool("SYNC_NAMES", true),
     url,
     pat: required("FIREFLY_PAT"),

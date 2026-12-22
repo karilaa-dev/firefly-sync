@@ -7,6 +7,8 @@ import { Firefly, FireflyError, type Group, type Journal, type Resource } from "
 
 export type Movement = {
   key: string;
+  /** A paired internal transfer has a second source ID on the receiving account. */
+  creditKey?: string;
   journal: Record<string, string>;
   relatedKeys?: string[];
   relation?: "Refund" | "Reimbursement";
