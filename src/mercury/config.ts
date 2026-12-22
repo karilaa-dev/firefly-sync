@@ -1,8 +1,11 @@
 import { identifier, type Inventory } from "./provider";
 
+export type ExternalAccount = { ownerEquityId: string } | { revenueId?: string; expenseId?: string };
+
 export interface Config {
   fireflyUrl?: string;
   accounts: Record<string, string>;
+  externalAccounts?: Record<string, ExternalAccount>;
   cards: Record<string, { accountId: string; fireflyId: string }>;
   paypalSettlementAccountIds: string[];
   paypalWalletId?: string;
@@ -42,6 +45,32 @@ export function validateConfig(config: Config, inventory: Inventory) {
     account(card.fireflyId);
   }
   if (config.paypalWalletId !== undefined) account(config.paypalWalletId);
+  if (config.externalAccounts !== undefined) {
+    const external = config.externalAccounts;
+    if (!external || typeof external !== "object" || Array.isArray(external))
+      throw new Error("Expected external accounts by Mercury counterparty ID.");
+    for (const [id, mapping] of Object.entries(external)) {
+      if (
+        !identifier(id) ||
+        Object.hasOwn(config.accounts, id) ||
+        Object.hasOwn(config.cards, id) ||
+        inventory.creditAccountIds.includes(id) ||
+        !mapping ||
+        typeof mapping !== "object" ||
+        Array.isArray(mapping)
+      )
+        throw new Error("Invalid external bank mapping.");
+      const keys = Object.keys(mapping);
+      if ("ownerEquityId" in mapping) {
+        if (keys.length !== 1) throw new Error("Owner equity cannot also be income or expense.");
+        account(mapping.ownerEquityId);
+      } else {
+        if (!keys.length || keys.some((k) => k !== "revenueId" && k !== "expenseId"))
+          throw new Error("Expected an explicit revenue or expense account.");
+        for (const value of Object.values(mapping)) account(value);
+      }
+    }
+  }
   for (const id of config.paypalSettlementAccountIds)
     if (!Object.hasOwn(config.accounts, id) || !config.paypalWalletId)
       throw new Error("PayPal settlements require a mapped Mercury bank account and PayPal wallet.");

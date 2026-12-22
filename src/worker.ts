@@ -187,6 +187,10 @@ export class Worker {
       unmapped,
       missing,
       issues: plan.issues.length,
+      externalTransfers: {
+        mapped: ready.filter((m) => m.externalBank).length,
+        review: plan.issues.filter((i) => i.externalTransfer).length,
+      },
       deferred,
       disabledCurrencies: [...disabledCurrencies],
       skipped: plan.skipped,

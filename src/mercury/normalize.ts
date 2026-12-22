@@ -1,5 +1,5 @@
 import type { Movement } from "../shared/import";
-import { usd, type Transaction, type Inventory, type Relation } from "./provider";
+import { usd, identifier, type Transaction, type Inventory, type Relation } from "./provider";
 import type { Config } from "./config";
 import { planRepayments, repayment } from "./repayments";
 
@@ -126,7 +126,7 @@ function referenced(tx: Transaction, rel: Relation) {
 
 export interface ImportPlan {
   movements: Movement[];
-  issues: { key: string; reason: string }[];
+  issues: { key: string; reason: string; externalTransfer?: boolean }[];
   skipped: Record<string, number>;
 }
 
@@ -293,6 +293,27 @@ export async function planTransactions(
         counted.add(credit.id);
         continue;
       }
+      if (tx.kind === "externalTransfer") {
+        // A linked external bank can post in both directions. Its display name
+        // is neither a stable identifier nor evidence that it belongs to us.
+        const id = tx.counterpartyId,
+          mappings = config.externalAccounts;
+        const target = identifier(id) && mappings && Object.hasOwn(mappings, id) ? mappings[id] : undefined;
+        if (!target) throw new Error("Unmapped external bank transfer.");
+        if (!Object.hasOwn(config.accounts, tx.accountId) || cardId(tx) || Object.keys(foreign(tx)).length)
+          throw new Error("Expected a domestic bank transfer.");
+        const incoming = tx.amount > 0;
+        const owner = "ownerEquityId" in target;
+        const other = owner ? target.ownerEquityId : incoming ? target.revenueId : target.expenseId;
+        if (!other) throw new Error("Unmapped external bank transfer direction.");
+        const bank = config.accounts[tx.accountId];
+        const movement = transfer(tx, incoming ? other : bank, incoming ? bank : other);
+        movement.journal.description = (tx.counterpartyName.trim() || "External transfer").slice(0, 255);
+        if (!owner) movement.journal.type = incoming ? "deposit" : "withdrawal";
+        movement.externalBank = { incoming, owner };
+        movements.push(movement);
+        continue;
+      }
       const paypal = tx.counterpartyName.trim().toUpperCase() === "PAYPAL";
       const settlementDescription = /^PAYPAL;\s*TRANSFER;/i.test(tx.bankDescription?.trim() ?? "");
       if (
@@ -345,6 +366,7 @@ export async function planTransactions(
     } catch (error) {
       issues.push({
         key: sourceKey(tx),
+        ...(tx.kind === "externalTransfer" ? { externalTransfer: true } : {}),
         reason: error instanceof Error ? error.message : "Cannot map Mercury record.",
       });
     }

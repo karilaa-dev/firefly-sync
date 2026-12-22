@@ -28,7 +28,11 @@ export function validateMapping(map: Mapping, url: string) {
   validateMercury(mc, { accounts: [], cards: [], creditAccountIds: [] });
   const banks = Object.values(mc.accounts);
   if (!banks.length || !Object.keys(pp.wallets).length) throw new Error("Empty provider mapping");
-  const assets = new Set([...banks, ...Object.values(mc.cards).map((c) => c.fireflyId)]);
+  const assets = new Set([
+    ...banks,
+    ...Object.values(mc.cards).map((c) => c.fireflyId),
+    ...Object.values(mc.externalAccounts ?? {}).flatMap((entry) => Object.values(entry)),
+  ]);
   if (
     Object.values(pp.wallets).some((v) => assets.has(v)) ||
     mc.paypalWalletId !== pp.wallets.USD ||

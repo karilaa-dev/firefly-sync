@@ -6,6 +6,7 @@ A Bun worker for bringing Mercury and PayPal activity into Firefly III. It start
 
 - Mercury checking, savings and individual credit cards map to separate USD asset accounts. Only posted, settled activity reaches the ledger. Purchases retain foreign merchant amounts and a link to the Mercury transaction when available.
 - Internal transfers and card repayments use Firefly transfers. A repayment spanning multiple cards is allocated only when provider evidence or the posted balances establish the amounts. An ambiguous allocation stays in review.
+- Linked external banks use Mercury's `counterpartyId` across both directions, even after a nickname change. New bank IDs and missing directions stay in review. Other transactions continue to sync.
 - PayPal payment and fee journals are linked. Wallet conversions use a transfer with both currencies. Holds do not change total funds. A withdrawal matched to a Mercury deposit is recorded once, on bank posting. A delayed or ambiguous match is reported separately.
 - Rules run on creation. Existing categories, tags, notes and descriptions are left alone. A changed amount, account, posting date or previously confirmed journal identity stops the affected import for review.
 - Mercury receipts, bills and identifiable invoice attachments are uploaded to the exact Firefly transaction journal. PDF, JPEG and PNG files up to 16 MiB are supported. The worker verifies the downloaded copy and skips check images and unrelated files.
@@ -17,6 +18,25 @@ A Bun worker for bringing Mercury and PayPal activity into Firefly III. It start
 Use a read-only Mercury token with access to accounts, cards, credit and transactions. To retrieve generated invoices, allow read access to Mercury Invoicing too. The PayPal application needs Transaction Search and balance reporting. The Firefly user must have access to the intended administration, transactions, accounts, links and attachments. Enable the relevant currencies and native link types first.
 
 Copy [mapping.example.json](mapping.example.json) to a private location and replace every example value. Use the Firefly URL and the user ID from `GET /api/v1/about/user`. Use an asset account ID for each bank, card and wallet. Mercury's `paypalSettlementAccountIds` contains **Mercury bank IDs**. PayPal's `settlementBankAccountIds` contains the corresponding **Firefly IDs**. Use the same USD wallet on both sides. A new bank or card requires explicit mapping. For a verified split, `mercury.repaymentAllocations` accepts a map from checking transaction ID to card IDs and exact decimal USD strings.
+
+### External bank transfers
+
+For posted Mercury `externalTransfer` transactions, set `mercury.externalAccounts` in your private mapping. Use the ID returned on the transaction, never a display name or account suffix.
+
+```json
+{
+  "externalAccounts": {
+    "owner-bank-id": { "ownerEquityId": "21" },
+    "another-bank-id": { "revenueId": "22", "expenseId": "23" }
+  }
+}
+```
+
+Use `ownerEquityId` only for owner contributions and draws. Point it at a dedicated, active USD asset account excluded from net worth. This bookkeeping account tracks the net movement between the owner and the business. It does not track the balance of a personal bank. Both directions use native transfers with an `Owner contribution` or `Owner draw` tag on creation. For actual income or spending use the corresponding revenue or expense account ID. You can configure just one direction.
+
+When upgrading, check `mercury.externalTransfers.review` and each linked bank's existing journals in preview. For an intentional reclassification, preserve the journal IDs, external IDs, bank legs, amounts and dates. The worker can adopt a verified in-place correction from the old name-based importer. It never rewrites historical postings itself.
+
+### Runtime settings
 
 Supply credentials at runtime. Keep the mapping private too.
 

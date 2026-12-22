@@ -9,6 +9,7 @@ export type Movement = {
   key: string;
   /** A paired internal transfer has a second source ID on the receiving account. */
   creditKey?: string;
+  externalBank?: { incoming: boolean; owner: boolean };
   journal: Record<string, string>;
   relatedKeys?: string[];
   relation?: "Refund" | "Reimbursement";
@@ -69,10 +70,41 @@ function fingerprint(movement: Movement, legacy = false) {
   const digest = createHash("sha256").update(JSON.stringify(fields)).digest("hex");
   return legacy ? digest : "v2:" + digest;
 }
+// Accept a previous name-based binding only after an operator has corrected
+// that very journal in Firefly. verify() still checks the new IDs and amount.
+function priorExternalBinding(m: Movement, binding: Binding, existing?: Item) {
+  if (
+    !m.externalBank ||
+    !binding.journal_id ||
+    !existing ||
+    String(existing.journal.transaction_journal_id) !== String(binding.journal_id)
+  )
+    return false;
+  const journal = { ...m.journal, type: m.externalBank.incoming ? "deposit" : "withdrawal" } as Record<
+    string,
+    string
+  >;
+  delete journal[m.externalBank.incoming ? "source_id" : "destination_id"];
+  const prior = { key: m.key, journal };
+  return binding.digest === fingerprint(prior) || binding.digest === fingerprint(prior, true);
+}
+
 function prepare(provider: Provider, movements: Movement[]) {
   const unique = new Map<string, Movement>();
   for (const m of movements) {
     const j = m.journal;
+    if (
+      m.externalBank &&
+      (provider !== "mercury" ||
+        j.internal_reference !== "externalTransfer" ||
+        !j.source_id ||
+        !j.destination_id ||
+        j.source_id === j.destination_id ||
+        j.source_name ||
+        j.destination_name ||
+        j.type !== (m.externalBank.owner ? "transfer" : m.externalBank.incoming ? "deposit" : "withdrawal"))
+    )
+      throw new Error("Invalid external transfer mapping");
     if (
       !m.key.startsWith(provider + ":") ||
       m.key.length > 255 ||
@@ -105,14 +137,20 @@ function prepare(provider: Provider, movements: Movement[]) {
   return unique;
 }
 async function verifyAccounts(api: Firefly, items: Iterable<Movement>) {
-  const accounts =
-    await api.list<Resource<{ type: string; account_role: string; active: boolean; currency_code: string }>>(
-      "/accounts?type=asset",
-    );
+  const rows = [...items];
+  const accounts = await api.list<
+    Resource<{
+      type: string;
+      account_role: string;
+      active: boolean;
+      currency_code: string;
+      include_net_worth?: boolean;
+    }>
+  >(rows.some((m) => m.externalBank && !m.externalBank.owner) ? "/accounts" : "/accounts?type=asset");
   const mapped = new Map(accounts.map((a) => [String(a.id), a.attributes]));
   const currencies = await api.list<Resource<{ code: string; enabled: boolean }>>("/currencies");
   const enabled = new Set(currencies.filter((c) => c.attributes.enabled).map((c) => c.attributes.code));
-  for (const { journal: j } of items) {
+  for (const { journal: j, externalBank } of rows) {
     for (const code of [j.currency_code, j.foreign_currency_code].filter(Boolean)) {
       if (!enabled.has(code)) throw new Error("Enable currency " + code + " in Firefly before importing");
     }
@@ -124,9 +162,15 @@ async function verifyAccounts(api: Firefly, items: Iterable<Movement>) {
         end === "destination" && j.type === "transfer" && j.foreign_currency_code
           ? j.foreign_currency_code
           : j.currency_code;
-      if (!account?.active || account.type !== "asset" || account.currency_code !== currency) {
-        throw new Error("Firefly mapped account " + id + " must be an asset account in " + currency);
-      }
+      const external = externalBank && end === (externalBank.incoming ? "source" : "destination");
+      const type =
+        external && !externalBank.owner ? (externalBank.incoming ? "revenue" : "expense") : "asset";
+      if (!account?.active || account.type !== type || account.currency_code !== currency)
+        throw new Error(
+          "Firefly mapped account " + id + " must be an active " + type + " account in " + currency,
+        );
+      if (external && externalBank.owner && account.include_net_worth !== false)
+        throw new Error("Owner equity must be excluded from net worth");
     }
   }
 }
@@ -277,7 +321,12 @@ export async function runImport(provider: Provider, movements: Movement[], optio
     for (const m of items.values()) {
       const local = bindings.get(m.key),
         existing = remote.get(m.key);
-      if (local && local.digest !== fingerprint(m) && local.digest !== fingerprint(m, true))
+      if (
+        local &&
+        local.digest !== fingerprint(m) &&
+        local.digest !== fingerprint(m, true) &&
+        !priorExternalBinding(m, local, existing)
+      )
         throw new Error("Provider amount, date or mapping changed: " + m.key);
       if (existing) {
         verify(m, existing);
@@ -310,7 +359,15 @@ export async function runImport(provider: Provider, movements: Movement[], optio
             error_if_duplicate_hash: false,
             apply_rules: true,
             fire_webhooks: false,
-            transactions: [{ ...m.journal, external_id: m.key }],
+            transactions: [
+              {
+                ...m.journal,
+                external_id: m.key,
+                ...(m.externalBank?.owner
+                  ? { tags: [m.externalBank.incoming ? "Owner contribution" : "Owner draw"] }
+                  : {}),
+              },
+            ],
           })
           .catch((error) => {
             // Firefly validates before dispatching the store service. A definitive
