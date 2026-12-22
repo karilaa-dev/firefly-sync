@@ -26,15 +26,17 @@ For posted Mercury `externalTransfer` transactions, set `mercury.externalAccount
 ```json
 {
   "externalAccounts": {
-    "owner-bank-id": { "ownerEquityId": "21" },
+    "linked-bank-id": { "transferId": "21" },
     "another-bank-id": { "revenueId": "22", "expenseId": "23" }
   }
 }
 ```
 
-Use `ownerEquityId` only for owner contributions and draws. Point it at a dedicated, active USD asset account excluded from net worth. This bookkeeping account tracks the net movement between the owner and the business. It does not track the balance of a personal bank. Both directions use native transfers with an `Owner contribution` or `Owner draw` tag on creation. For actual income or spending use the corresponding revenue or expense account ID. You can configure just one direction.
+Use `transferId` for a linked account that posts transfers in both directions. It must be an active USD asset excluded from net worth. For deposits or withdrawals use the corresponding revenue or expense account ID. You can configure just one direction. A directional mapping also identifies a domestic `other` payment by counterparty ID, even if the display name changes. An unmatched `externalTransfer` goes to review.
 
-When upgrading, check `mercury.externalTransfers.review` and each linked bank's existing journals in preview. For an intentional reclassification, preserve the journal IDs, external IDs, bank legs, amounts and dates. The worker can adopt a verified in-place correction from the old name-based importer. It never rewrites historical postings itself.
+Keep classification in Firefly. The importer submits new transactions with `apply_rules` enabled. A native rule or a manual edit can convert a mapped deposit or withdrawal to a transfer against an explicitly mapped `transferId`. Only the counterparty can change. The provider fingerprint, linked journal, bank account, direction, date, currency and amount must still agree. Editing one existing journal has no effect on future imports. Use a strict Firefly rule with the counterparty account ID and transaction type for recurring conversions or tags.
+
+When upgrading from the previous schema, rename `ownerEquityId` to `transferId` in the private mapping and configure any desired tagging in Firefly. Preview before enabling writes. The worker can adopt a verified in-place correction from the old name-based importer. It never rewrites historical postings itself.
 
 ### Runtime settings
 

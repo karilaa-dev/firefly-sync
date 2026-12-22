@@ -1,6 +1,6 @@
 import { identifier, type Inventory } from "./provider";
 
-export type ExternalAccount = { ownerEquityId: string } | { revenueId?: string; expenseId?: string };
+export type ExternalAccount = { transferId: string } | { revenueId?: string; expenseId?: string };
 
 export interface Config {
   fireflyUrl?: string;
@@ -61,9 +61,10 @@ export function validateConfig(config: Config, inventory: Inventory) {
       )
         throw new Error("Invalid external bank mapping.");
       const keys = Object.keys(mapping);
-      if ("ownerEquityId" in mapping) {
-        if (keys.length !== 1) throw new Error("Owner equity cannot also be income or expense.");
-        account(mapping.ownerEquityId);
+      if ("transferId" in mapping) {
+        if (keys.length !== 1)
+          throw new Error("A mapped transfer cannot also use a revenue or expense account.");
+        account(mapping.transferId);
       } else {
         if (!keys.length || keys.some((k) => k !== "revenueId" && k !== "expenseId"))
           throw new Error("Expected an explicit revenue or expense account.");

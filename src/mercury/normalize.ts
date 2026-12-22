@@ -228,6 +228,11 @@ export async function planTransactions(
     return card.fireflyId;
   }
 
+  // Only explicitly linked, non-portfolio accounts can replace the counterparty
+  // leg when Firefly converts a deposit or withdrawal to a transfer.
+  const transferIds = Object.values(config.externalAccounts ?? {}).flatMap((entry) =>
+    "transferId" in entry ? [entry.transferId] : [],
+  );
   const repayments = await planRepayments(transactions, config, parents, (tx) => resolveCard(tx, new Set()));
   for (const tx of transactions) {
     if (counted.has(tx.id) || !include(tx)) continue;
@@ -293,34 +298,14 @@ export async function planTransactions(
         counted.add(credit.id);
         continue;
       }
-      if (tx.kind === "externalTransfer") {
-        // A linked external bank can post in both directions. Its display name
-        // is neither a stable identifier nor evidence that it belongs to us.
-        const id = tx.counterpartyId,
-          mappings = config.externalAccounts;
-        const target = identifier(id) && mappings && Object.hasOwn(mappings, id) ? mappings[id] : undefined;
-        if (!target) throw new Error("Unmapped external bank transfer.");
-        if (!Object.hasOwn(config.accounts, tx.accountId) || cardId(tx) || Object.keys(foreign(tx)).length)
-          throw new Error("Expected a domestic bank transfer.");
-        const incoming = tx.amount > 0;
-        const owner = "ownerEquityId" in target;
-        const other = owner ? target.ownerEquityId : incoming ? target.revenueId : target.expenseId;
-        if (!other) throw new Error("Unmapped external bank transfer direction.");
-        const bank = config.accounts[tx.accountId];
-        const movement = transfer(tx, incoming ? other : bank, incoming ? bank : other);
-        movement.journal.description = (tx.counterpartyName.trim() || "External transfer").slice(0, 255);
-        if (!owner) movement.journal.type = incoming ? "deposit" : "withdrawal";
-        movement.externalBank = { incoming, owner };
-        movements.push(movement);
-        continue;
-      }
       const paypal = tx.counterpartyName.trim().toUpperCase() === "PAYPAL";
       const settlementDescription = /^PAYPAL;\s*TRANSFER;/i.test(tx.bankDescription?.trim() ?? "");
       if (
-        settlementDescription ||
-        (paypal &&
-          tx.accountId in config.accounts &&
-          !["creditCardTransaction", "debitCardTransaction"].includes(tx.kind))
+        tx.kind !== "externalTransfer" &&
+        (settlementDescription ||
+          (paypal &&
+            tx.accountId in config.accounts &&
+            !["creditCardTransaction", "debitCardTransaction"].includes(tx.kind)))
       ) {
         if (
           !paypal ||
@@ -338,6 +323,33 @@ export async function planTransactions(
         continue;
       }
       const originals = originalsOf(tx);
+      const id = tx.counterpartyId,
+        mappings = config.externalAccounts;
+      const target = identifier(id) && mappings && Object.hasOwn(mappings, id) ? mappings[id] : undefined;
+      const incoming = tx.amount > 0;
+      // Some bank payments arrive as "other". Bind only an explicitly mapped
+      // direction. Card payments, linked refunds and settlements keep their paths.
+      const mappedPayment =
+        tx.kind === "other" &&
+        target &&
+        !("transferId" in target) &&
+        (incoming ? target.revenueId : target.expenseId) &&
+        !originals.length;
+      if (tx.kind === "externalTransfer" || mappedPayment) {
+        if (!target) throw new Error("Unmapped external bank transfer.");
+        if (!Object.hasOwn(config.accounts, tx.accountId) || cardId(tx) || Object.keys(foreign(tx)).length)
+          throw new Error("Expected a domestic bank transfer.");
+        const direct = "transferId" in target;
+        const other = direct ? target.transferId : incoming ? target.revenueId : target.expenseId;
+        if (!other) throw new Error("Unmapped external bank transfer direction.");
+        const bank = config.accounts[tx.accountId];
+        const movement = transfer(tx, incoming ? other : bank, incoming ? bank : other);
+        movement.journal.description = (tx.counterpartyName.trim() || "External transfer").slice(0, 255);
+        if (!direct) movement.journal.type = incoming ? "deposit" : "withdrawal";
+        movement.externalBank = { incoming, transferIds };
+        movements.push(movement);
+        continue;
+      }
       const account = bankOrCard(tx, await resolveCard(tx, new Set()));
       const deposit = tx.amount > 0;
       const merchant = (tx.counterpartyName.trim() || "Mercury " + tx.kind).slice(0, 255);

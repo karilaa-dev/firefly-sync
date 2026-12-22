@@ -9,7 +9,7 @@ export type Movement = {
   key: string;
   /** A paired internal transfer has a second source ID on the receiving account. */
   creditKey?: string;
-  externalBank?: { incoming: boolean; owner: boolean };
+  externalBank?: { incoming: boolean; transferIds: readonly string[] };
   journal: Record<string, string>;
   relatedKeys?: string[];
   relation?: "Refund" | "Reimbursement";
@@ -96,13 +96,18 @@ function prepare(provider: Provider, movements: Movement[]) {
     if (
       m.externalBank &&
       (provider !== "mercury" ||
-        j.internal_reference !== "externalTransfer" ||
+        !["externalTransfer", "other"].includes(j.internal_reference) ||
+        j.foreign_amount ||
+        j.currency_code !== "USD" ||
         !j.source_id ||
         !j.destination_id ||
         j.source_id === j.destination_id ||
         j.source_name ||
         j.destination_name ||
-        j.type !== (m.externalBank.owner ? "transfer" : m.externalBank.incoming ? "deposit" : "withdrawal"))
+        (j.type === "transfer"
+          ? j.internal_reference !== "externalTransfer" ||
+            !m.externalBank.transferIds.includes(m.externalBank.incoming ? j.source_id : j.destination_id)
+          : j.type !== (m.externalBank.incoming ? "deposit" : "withdrawal")))
     )
       throw new Error("Invalid external transfer mapping");
     if (
@@ -146,8 +151,14 @@ async function verifyAccounts(api: Firefly, items: Iterable<Movement>) {
       currency_code: string;
       include_net_worth?: boolean;
     }>
-  >(rows.some((m) => m.externalBank && !m.externalBank.owner) ? "/accounts" : "/accounts?type=asset");
+  >(rows.some((m) => m.externalBank && m.journal.type !== "transfer") ? "/accounts" : "/accounts?type=asset");
   const mapped = new Map(accounts.map((a) => [String(a.id), a.attributes]));
+  const transferIds = new Set(rows.flatMap((m) => m.externalBank?.transferIds ?? []));
+  for (const id of transferIds) {
+    const a = mapped.get(id);
+    if (!a?.active || a.type !== "asset" || a.currency_code !== "USD" || a.include_net_worth !== false)
+      throw new Error("External transfer accounts must be active USD assets excluded from net worth");
+  }
   const currencies = await api.list<Resource<{ code: string; enabled: boolean }>>("/currencies");
   const enabled = new Set(currencies.filter((c) => c.attributes.enabled).map((c) => c.attributes.code));
   for (const { journal: j, externalBank } of rows) {
@@ -164,13 +175,11 @@ async function verifyAccounts(api: Firefly, items: Iterable<Movement>) {
           : j.currency_code;
       const external = externalBank && end === (externalBank.incoming ? "source" : "destination");
       const type =
-        external && !externalBank.owner ? (externalBank.incoming ? "revenue" : "expense") : "asset";
+        external && j.type !== "transfer" ? (externalBank.incoming ? "revenue" : "expense") : "asset";
       if (!account?.active || account.type !== type || account.currency_code !== currency)
         throw new Error(
           "Firefly mapped account " + id + " must be an active " + type + " account in " + currency,
         );
-      if (external && externalBank.owner && account.include_net_worth !== false)
-        throw new Error("Owner equity must be excluded from net worth");
     }
   }
 }
@@ -189,6 +198,17 @@ export function readGroups(groups: Group[], provider: Provider) {
 export function verify(m: Movement, item: Item) {
   const j = m.journal,
     r = item.journal;
+  // Preserve the provider fingerprint. A native rule or manual conversion
+  // can replace only the non-bank leg with a validated external transfer account.
+  const converted =
+    m.externalBank &&
+    j.type !== "transfer" &&
+    r.type === "transfer" &&
+    !r.foreign_amount &&
+    !r.foreign_currency_code &&
+    m.externalBank.transferIds.includes(String(m.externalBank.incoming ? r.source_id : r.destination_id));
+  const source = converted && m.externalBank?.incoming ? undefined : j.source_id;
+  const destination = converted && !m.externalBank?.incoming ? undefined : j.destination_id;
   // Manual tags, categories, notes and counterparty naming belong to the operator.
   // Firefly returns local time at one-second precision. Mercury may send a UTC
   // timestamp with microseconds falling on a different local calendar day.
@@ -198,11 +218,11 @@ export function verify(m: Movement, item: Item) {
       : Math.floor(Date.parse(r.date) / 1000) === Math.floor(Date.parse(j.date) / 1000);
   const mismatch =
     r.external_id !== m.key ||
-    r.type !== j.type ||
+    (!converted && r.type !== j.type) ||
     decimal(r.amount) !== decimal(j.amount) ||
     r.currency_code !== j.currency_code ||
-    (j.source_id && String(r.source_id) !== j.source_id) ||
-    (j.destination_id && String(r.destination_id) !== j.destination_id) ||
+    (source && String(r.source_id) !== source) ||
+    (destination && String(r.destination_id) !== destination) ||
     (j.foreign_amount &&
       (decimal(r.foreign_amount) !== decimal(j.foreign_amount) ||
         r.foreign_currency_code !== j.foreign_currency_code)) ||
@@ -363,9 +383,6 @@ export async function runImport(provider: Provider, movements: Movement[], optio
               {
                 ...m.journal,
                 external_id: m.key,
-                ...(m.externalBank?.owner
-                  ? { tags: [m.externalBank.incoming ? "Owner contribution" : "Owner draw"] }
-                  : {}),
               },
             ],
           })

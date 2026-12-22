@@ -13,7 +13,7 @@ const config: Config = {
   cards: {},
   paypalSettlementAccountIds: [],
   externalAccounts: {
-    personal: { ownerEquityId: "20" },
+    personal: { transferId: "20" },
     client: { revenueId: "21" },
     supplier: { expenseId: "22" },
   },
@@ -42,7 +42,7 @@ const plan = (rows: Transaction[]) =>
     throw Error("unexpected lookup");
   });
 
-test("both directions use one excluded owner equity account across banks and nicknames", async () => {
+test("both directions use one excluded external transfer account across banks and nicknames", async () => {
   validateConfig(config, inventory);
   const result = await plan([
     tx("a", 10),
@@ -75,16 +75,11 @@ test("no name-based fallback for unknown IDs or unapproved transfer directions",
   ]);
   expect(result.issues).toHaveLength(5);
   expect(result.movements.map((m) => m.key)).toEqual(["mercury:checking:f"]);
-  for (const mapping of [
-    { ownerEquityId: "10" },
-    { revenueId: "0" },
-    { ownerEquityId: "20", expenseId: "22" },
-    {},
-  ])
+  for (const mapping of [{ transferId: "10" }, { revenueId: "0" }, { transferId: "20", expenseId: "22" }, {}])
     expect(() => validateConfig({ ...config, externalAccounts: { other: mapping } }, inventory)).toThrow();
 });
 
-test("migrate only verified external journal bindings and write tags exactly once for new transfers", async () => {
+test("migrate only verified external journal bindings and leave tagging to Firefly", async () => {
   const dir = mkdtempSync(join(tmpdir(), "external-transfer-"));
   const files: any[] = [];
   const bank = (id: string) => ({
@@ -149,13 +144,120 @@ test("migrate only verified external journal bindings and write tags exactly onc
     expect(first.tags).toEqual(["Custom"]);
     const more = await plan([tx("c", 12), tx("d", -2)]);
     expect((await run(more.movements)).created).toBe(2);
-    expect(files.slice(2).map((g) => g.attributes.transactions[0].tags)).toEqual([
-      ["Owner contribution"],
-      ["Owner draw"],
-    ]);
+    for (const file of files.slice(2)) expect(file.attributes.transactions[0]).not.toHaveProperty("tags");
     expect((await run([...movements, ...more.movements])).created).toBe(0);
     expect(posts).toBe(4);
     await expect(run(legacy)).rejects.toThrow("mapping changed");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("only configured payment IDs get a directional account and keep ordinary bank semantics", async () => {
+  const payment = (id: string, amount: number, party: string) => ({
+    ...tx(id, amount, party, "New label"),
+    kind: "other",
+  });
+  const result = await plan([
+    payment("a", 10, "client"),
+    payment("b", 10, "unrelated"),
+    payment("c", -5, "client"),
+    { ...payment("d", 10, "client"), status: "pending" },
+    { ...payment("e", 10, "client"), cardId: "a-card" },
+    { ...payment("f", 10, "client"), merchant: { amount: 1000, currency: "CAD" } },
+    { ...payment("g", 10, "client"), bankDescription: "PAYPAL; TRANSFER;" },
+  ]);
+  expect(result.issues).toHaveLength(3);
+  expect(result.skipped.pending).toBe(1);
+  expect(result.movements).toHaveLength(3);
+  const [mapped, unrelated, outgoing] = result.movements;
+  expect(mapped.journal).toMatchObject({ source_id: "21", destination_id: "10", type: "deposit" });
+  expect(mapped.journal).not.toHaveProperty("tags");
+  expect(unrelated.journal).toMatchObject({ type: "deposit", source_name: "New label" });
+  expect(outgoing.journal).toMatchObject({ type: "withdrawal", destination_name: "New label" });
+  expect(unrelated.externalBank).toBeUndefined();
+  expect(outgoing.externalBank).toBeUndefined();
+});
+
+test("Firefly may convert only the mapped counterparty leg, on creation or after a one-off edit", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "native-rule-"));
+  const files: any[] = [];
+  const assets = ["10", "11", "20", "21", "22"].map((id) => ({
+    id,
+    attributes: {
+      type: id === "21" ? "revenue" : id === "22" ? "expense" : "asset",
+      currency_code: "USD",
+      active: true,
+      include_net_worth: id !== "20",
+    },
+  }));
+  const api = {
+    base: "https://ledger.example/api/v1",
+    list: async (path: string) => {
+      if (path === "/accounts") return assets;
+      if (path === "/transactions") return files;
+      if (path === "/currencies") return [{ attributes: { code: "USD", enabled: true } }];
+      throw Error("unexpected list");
+    },
+    request: async (path: string, body: any) => {
+      if (path === "/about/user") return { data: { id: "1", attributes: {} } };
+      if (path === "/transactions" && body) {
+        expect(body.apply_rules).toBe(true);
+        const id = String(files.length + 1);
+        const j = { ...body.transactions[0], transaction_journal_id: id };
+        expect(j).not.toHaveProperty("tags");
+        if (j.internal_reference === "other") {
+          expect(j).toMatchObject({ type: "deposit", source_id: "21" });
+          Object.assign(j, { source_id: "20", type: "transfer", tags: ["Native rule"] });
+        }
+        const data = { id, attributes: { transactions: [j] } };
+        files.push(data);
+        return { data };
+      }
+      if (path.startsWith("/transactions/"))
+        return { data: files.find((g) => g.id === path.split("/").at(-1)) };
+      throw Error("unexpected request");
+    },
+  } as unknown as Firefly;
+  const run = (movements: Movement[], apply = true) =>
+    runImport("mercury", movements, { api, apply, statePath: join(dir, "history.sqlite") });
+  try {
+    const rows = [
+      { ...tx("a", 10, "client"), kind: "other" },
+      tx("b", 12, "client"),
+      tx("c", -3, "supplier"),
+    ];
+    const { movements } = await plan(rows);
+    expect((await run(movements)).created).toBe(3);
+    const [automatic, manual, debit] = files.map((g) => g.attributes.transactions[0]);
+    Object.assign(manual, { source_id: "20", type: "transfer" });
+    Object.assign(debit, { destination_id: "20", type: "transfer" });
+    expect((await run(movements, false)).planned).toBe(0);
+    expect((await run(movements)).existing).toBe(3);
+    for (const patch of [
+      { source_id: "11" },
+      { destination_id: "11" },
+      { amount: "9" },
+      { date: "2026-02-02" },
+      { currency_code: "CAD" },
+      { foreign_amount: "1" },
+      { type: "withdrawal" },
+    ]) {
+      const original = { ...automatic };
+      Object.assign(automatic, patch);
+      await expect(run(movements)).rejects.toThrow("Review changed");
+      delete automatic.foreign_amount;
+      Object.assign(automatic, original);
+    }
+    debit.source_id = "10";
+    await expect(run(movements)).rejects.toThrow("Review changed");
+    debit.source_id = "11";
+    const next = await plan([...rows, tx("d", 12, "client")]);
+    expect((await run(next.movements)).created).toBe(1);
+    expect(files[3].attributes.transactions[0]).toMatchObject({ type: "deposit", source_id: "21" });
+    expect(automatic.tags).toEqual(["Native rule"]);
+    expect((await run(next.movements)).created).toBe(0);
+    expect(files).toHaveLength(4);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
