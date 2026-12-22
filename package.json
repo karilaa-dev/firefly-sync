@@ -1,0 +1,20 @@
+{
+  "name": "firefly-sync",
+  "private": true,
+  "type": "module",
+  "description": "Sync Mercury and PayPal activity and receipts to Firefly III",
+  "packageManager": "bun@1.4.4",
+  "engines": {"bun":"1.4.4"},
+  "scripts": {
+    "start": "bun --no-env-file src/main.ts",
+    "preview": "bun --no-env-file src/main.ts preview",
+    "once": "bun --no-env-file src/main.ts once",
+    "check": "tsc --noEmit && bun test",
+    "format": "prettier --write src"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.4",
+    "prettier": "3.6.2",
+    "typescript": "5.9.3"
+  }
+}

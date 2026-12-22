@@ -1,0 +1,16 @@
+{
+  "fireflyUrl": "https://ledger.example.org",
+  "fireflyUserId": "1",
+  "mercury": {
+    "accounts": { "checking-id": "10", "savings-id": "11" },
+    "cards": { "card-id": { "accountId": "facility-id", "fireflyId": "12" } },
+    "paypalSettlementAccountIds": ["checking-id"],
+    "paypalWalletId": "13"
+  },
+  "paypal": {
+    "environment": "live",
+    "merchantId": "MYMERCHANT",
+    "wallets": { "USD": "13" },
+    "settlementBankAccountIds": ["10"]
+  }
+}
