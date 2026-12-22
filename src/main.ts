@@ -32,7 +32,7 @@ async function main() {
     );
     while (!stopped) {
       const start = Date.now();
-      const report = await worker.run(start);
+      const report = await worker.run();
       const end = Date.now(),
         due = nextRun(start, end, config.intervalMs);
       const status = {

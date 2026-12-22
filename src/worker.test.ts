@@ -292,6 +292,8 @@ test("two-provider preview, first write, replay, and restart against native Fire
     links: any[] = [],
     writes: string[] = [];
   const assets = [asset("10", "Bank"), asset("11", "Wallet")];
+  let extra: Transaction[] = [];
+  let oldest = Infinity;
   let operator = "1",
     failMercury = false,
     paypalCalls = 0;
@@ -312,7 +314,7 @@ test("two-provider preview, first write, replay, and restart against native Fire
       if (route.endsWith("/credit")) return json({ accounts: [] });
       if (route.endsWith("/cards")) return json({ cards: [] });
       if (route.endsWith("/transactions"))
-        return json({ transactions: more ? [] : [purchase, pending, settlement] });
+        return json({ transactions: more ? [] : [purchase, pending, settlement, ...extra] });
     }
     if (u.hostname === "api-m.paypal.com") {
       if (route.endsWith("/token")) return json({ access_token: "example", expires_in: 3600 });
@@ -326,6 +328,7 @@ test("two-provider preview, first write, replay, and restart against native Fire
         paypalCalls++;
         const start = Date.parse(u.searchParams.get("start_date")!),
           end = Date.parse(u.searchParams.get("end_date")!);
+        oldest = Math.min(start, oldest);
         const rows = [payment, payout].filter((e) => {
           const time = Date.parse(e.transaction_info.transaction_initiation_date);
           return time >= start && time <= end;
@@ -374,7 +377,10 @@ test("two-provider preview, first write, replay, and restart against native Fire
   let state = new State(dir);
   try {
     const now = Date.parse("2026-01-05T00:00:00Z");
-    const preview = await new Worker(config, state, false).run(now);
+    // Simulate a catch-up lasting longer than the 60-second retention retry cap.
+    let reads = 0;
+    const preview = await new Worker(config, state, false).run(() => (reads++ === 0 ? now - 82000 : now));
+    expect(oldest).toBe(Date.parse("2023-01-05T00:00:00Z"));
     expect(preview).toMatchObject({
       ok: true,
       mercury: { planned: 2 },
@@ -382,14 +388,14 @@ test("two-provider preview, first write, replay, and restart against native Fire
     });
     expect(writes).toHaveLength(0);
     const writer = new Worker({ ...config, apply: true }, state, false);
-    expect(await writer.run(now)).toMatchObject({
+    expect(await writer.run(() => now)).toMatchObject({
       ok: true,
       mercury: { created: 2 },
       paypal: { created: 2, linksCreated: 1, transfers: { matched: 1 } },
     });
     expect(groups.filter((g) => g.attributes.transactions[0].type === "transfer")).toHaveLength(1);
     expect(links[0].attributes).toMatchObject({ inward_id: "103", outward_id: "104" });
-    expect(await writer.run(now + 900000)).toMatchObject({
+    expect(await writer.run(() => now + 900000)).toMatchObject({
       ok: true,
       mercury: { created: 0 },
       paypal: { full: false, created: 0 },
@@ -397,22 +403,58 @@ test("two-provider preview, first write, replay, and restart against native Fire
     state.close();
     state = new State(dir);
     const restarted = new Worker({ ...config, apply: true }, state, false);
-    expect(await restarted.run(now + 1800000)).toMatchObject({ ok: true, paypal: { full: false } });
+    expect(await restarted.run(() => now + 1800000)).toMatchObject({ ok: true, paypal: { full: false } });
     expect(writes).toHaveLength(5);
+    extra = [{ ...purchase, id: "foreign", merchant: { currency: "EUR", amount: -890 } }];
+    expect(await restarted.run(() => now + 2100000)).toMatchObject({
+      ok: false,
+      mercury: { created: 0, existing: 2, deferred: 1, disabledCurrencies: ["EUR"] },
+      paypal: { created: 0 },
+    });
+    extra = [];
     const beforeCalls = paypalCalls;
     failMercury = true;
-    expect(await restarted.run(now + 2700000)).toMatchObject({
+    expect(await restarted.run(() => now + 2700000)).toMatchObject({
       ok: false,
       mercury: { error: "rate_limit" },
       paypal: { created: 0 },
     });
     expect(paypalCalls).toBeGreaterThan(beforeCalls);
     operator = "2";
-    expect(await restarted.run(now + 3600000)).toMatchObject({ ok: false, error: "unexpected_firefly_user" });
+    expect(await restarted.run(() => now + 3600000)).toMatchObject({
+      ok: false,
+      error: "unexpected_firefly_user",
+    });
     expect(writes).toHaveLength(5);
   } finally {
     globalThis.fetch = originalFetch;
     state.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+import { bankCheck, walletCheck } from "./balances";
+test("compare credit facilities in aggregate, and wallet totals at the reporting cutoff", () => {
+  const cards = { a: { accountId: "credit", fireflyId: "1" }, b: { accountId: "credit", fireflyId: "2" } };
+  const a = asset("1", "Card A"),
+    b = asset("2", "Card B");
+  a.attributes.current_balance = "-12.000000";
+  b.attributes.current_balance = "2.55";
+  const config = { ...map.mercury, cards, accounts: {} };
+  expect(bankCheck([a, b], config, { credit: -9.45 })).toEqual({
+    compared: 1,
+    differences: 0,
+    unavailable: 0,
+  });
+  expect(bankCheck([a, b], config, { credit: -9.46 }).differences).toBe(1);
+  expect(bankCheck([a], config, { credit: -9.45 }).unavailable).toBe(1);
+  const reports = { USD: { currency_code: "USD", value: "-10.000000" } };
+  expect(walletCheck([group], { USD: "10" }, reports, "2026-01-02T00:00:00Z").differences).toBe(0);
+  expect(walletCheck([group], { USD: "10" }, reports, "2026-01-01T23:59:59Z").differences).toBe(1);
+});
+test("preview rejects writes even if an importer calls the Firefly client directly", async () => {
+  const api = new Firefly(base, "fixture", undefined, false);
+  await expect(api.request("/transactions", { transactions: [] })).rejects.toThrow("Preview blocks");
+  await expect(api.request("/accounts/1", { name: "Example" }, "PUT")).rejects.toThrow("Preview blocks");
+  await expect(api.request("/attachments/1/upload", Buffer.from("sample"))).rejects.toThrow("Preview blocks");
 });

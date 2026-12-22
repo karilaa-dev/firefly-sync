@@ -127,7 +127,21 @@ export class Worker {
       mapped.cards.length;
     const rows = await this.mercury.transactions();
     const plan = await planTransactions(rows, mc, inv, (id) => this.mercury.byId(id));
-    const result = await runImport("mercury", plan.movements, {
+    // Keep both amounts or defer the individual posting. Do not collapse an
+    // unconfigured foreign amount into USD or strand other bank accounts.
+    const currencies = await this.api.list<{ id: string; attributes: { code: string; enabled: boolean } }>(
+      "/currencies",
+    );
+    const enabled = new Set(currencies.filter((c) => c.attributes.enabled).map((c) => c.attributes.code));
+    const disabledCurrencies = new Set<string>();
+    const ready = plan.movements.filter((m) => {
+      const code = m.journal.foreign_currency_code;
+      if (!code || enabled.has(code)) return true;
+      disabledCurrencies.add(code);
+      return false;
+    });
+    const deferred = plan.movements.length - ready.length;
+    const result = await runImport("mercury", ready, {
       apply,
       statePath: join(this.state.dir, "mercury.sqlite"),
       api: this.api,
@@ -147,9 +161,7 @@ export class Worker {
       ? bankCheck(await this.api.list<Asset>("/accounts?type=asset"), mc, inv.balances ?? {})
       : undefined;
     const namesReport = names ? await syncNames(this.api, this.state.db, mapped, mc, apply) : undefined;
-    const files = receipts
-      ? await syncReceipts(this.api, this.state.db, rows, plan.movements, apply)
-      : undefined;
+    const files = receipts ? await syncReceipts(this.api, this.state.db, rows, ready, apply) : undefined;
     return {
       ...result,
       balances,
@@ -157,6 +169,7 @@ export class Worker {
         (balances?.differences ?? 0) +
         (balances?.unavailable ?? 0) +
         plan.issues.length +
+        deferred +
         unmapped +
         missing +
         (files?.review ?? 0) +
@@ -165,13 +178,15 @@ export class Worker {
       unmapped,
       missing,
       issues: plan.issues.length,
+      deferred,
+      disabledCurrencies: [...disabledCurrencies],
       skipped: plan.skipped,
       names: namesReport,
       receipts: files,
     };
   }
 
-  async syncPaypal(now: number) {
+  async syncPaypal(clock: () => number) {
     const {
       map: { paypal: pp },
       apply,
@@ -183,13 +198,16 @@ export class Worker {
     const statePath = join(this.state.dir, "paypal.sqlite");
     const key = "paypal:" + JSON.stringify([scope, pp.wallets, pp.settlementBankAccountIds]);
     const last = this.state.get<Progress>(key);
+    // The oldest permissible second moves during Mercury catch-up, OAuth and
+    // merchant verification. Derive it immediately before the reporting call.
+    const now = clock();
     const { start, end, full } = windowFor(now, last);
     const scan = await history(
       (p) => this.paypal.get("transactions", p),
       id.merchantId,
       start,
       end,
-      full ? () => historyRange().start : undefined,
+      full ? () => historyRange(clock()).start : undefined,
     );
     const plan = planMovements(scan.details, pp);
     if (plan.review.length) throw new Review("paypal_unresolved_events");
@@ -223,7 +241,8 @@ export class Worker {
     };
   }
 
-  async run(now = Date.now()) {
+  async run(clock: () => number = Date.now) {
+    const now = clock();
     const { apply } = this.config;
     this.projected = [];
     const base = { event: "sync", at: new Date(now).toISOString(), mode: apply ? "apply" : "preview" };
@@ -244,7 +263,7 @@ export class Worker {
     if ("error" in check) return { ...base, ok: false, error: check.error };
     // Mercury first: its posted bank transfers are the evidence for PayPal withdrawals.
     const mercury = await step("mercury", () => this.syncMercury());
-    const paypal = await step("paypal", () => this.syncPaypal(now));
+    const paypal = await step("paypal", () => this.syncPaypal(clock));
     const backup = apply
       ? await step("snapshot", async () => {
           this.state.snapshot(Date.now());
