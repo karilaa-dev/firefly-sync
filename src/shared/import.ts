@@ -15,7 +15,7 @@ export type Movement = {
   relation?: "Refund" | "Reimbursement";
 };
 type Provider = "paypal" | "mercury";
-type Item = { journal: Journal; groupId: string };
+type Item = { journal: Journal; groupId: string; parts?: Journal[] };
 type Binding = { key: string; digest: string; journal_id: string | null };
 type Options = { apply: boolean; statePath: string; api?: Firefly; previewNew?: (rows: Movement[]) => void };
 
@@ -190,11 +190,64 @@ export function readGroups(groups: Group[], provider: Provider) {
       const key = journal.external_id;
       if (!key?.startsWith(provider + ":")) continue;
       if (rows.has(key)) throw new Error("Duplicate external ID in Firefly: " + key);
-      rows.set(key, { groupId: group.id, journal });
+      const parts = group.attributes.transactions;
+      rows.set(key, { groupId: group.id, journal, parts: parts.length > 1 ? parts : undefined });
     }
   }
   return rows;
 }
+// A card purchase may be allocated across multiple Firefly journals. Keep the
+// original journal as the unique bank reference and receipt/link target.
+function matchesAmount(m: Movement, item: Item) {
+  const { journal: posted, parts } = item;
+  const j = m.journal;
+  if (
+    !parts ||
+    !m.key.startsWith("mercury:") ||
+    j.type !== "withdrawal" ||
+    !["creditCardTransaction", "debitCardTransaction"].includes(j.internal_reference)
+  )
+    return decimal(posted.amount) === decimal(j.amount);
+  if (
+    m.externalBank ||
+    !j.source_id ||
+    !posted.destination_id ||
+    j.currency_code !== "USD" ||
+    j.foreign_amount ||
+    j.foreign_currency_code
+  )
+    return false;
+
+  function cents(amount: string) {
+    const value = decimal(amount);
+    if (!value || !/^\d+(?:\.\d{1,2})?$/.test(value)) return null;
+    const [whole, fraction = ""] = value.split(".");
+    return BigInt(whole + fraction.padEnd(2, "0"));
+  }
+  const ids = new Set<string>();
+  let total = 0n;
+  for (const part of parts) {
+    const units = cents(part.amount);
+    if (
+      !units ||
+      !part.transaction_journal_id ||
+      ids.has(String(part.transaction_journal_id)) ||
+      (part !== posted && part.external_id) ||
+      part.type !== "withdrawal" ||
+      String(part.source_id) !== j.source_id ||
+      String(part.destination_id) !== String(posted.destination_id) ||
+      part.currency_code !== j.currency_code ||
+      part.foreign_amount ||
+      part.foreign_currency_code ||
+      Date.parse(part.date) !== Date.parse(posted.date)
+    )
+      return false;
+    ids.add(String(part.transaction_journal_id));
+    total += units;
+  }
+  return total === cents(j.amount);
+}
+
 export function verify(m: Movement, item: Item) {
   const j = m.journal,
     r = item.journal;
@@ -219,7 +272,7 @@ export function verify(m: Movement, item: Item) {
   const mismatch =
     r.external_id !== m.key ||
     (!converted && r.type !== j.type) ||
-    decimal(r.amount) !== decimal(j.amount) ||
+    !matchesAmount(m, item) ||
     r.currency_code !== j.currency_code ||
     (source && String(r.source_id) !== source) ||
     (destination && String(r.destination_id) !== destination) ||
